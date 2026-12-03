@@ -156,6 +156,8 @@ export declare class FusionCoordinator {
         note: string;
         effectsStopped?: boolean;
     }): Promise<void>;
+    /** True once closing started. A closed coordinator must never serve a new step. */
+    get closed(): boolean;
     close(): Promise<void>;
 }
 export {};

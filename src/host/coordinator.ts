@@ -2167,6 +2167,11 @@ export class FusionCoordinator {
     return dispose
   }
 
+  /** True once closing started. A closed coordinator must never serve a new step. */
+  get closed(): boolean {
+    return this.#closing
+  }
+
   async close(): Promise<void> {
     this.#statusAbort.abort()
     await this.modelControl.close()

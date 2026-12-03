@@ -38,6 +38,26 @@ const defaultWorkerTools = [nativeShellTool, 'read', 'write', 'edit', 'glob', 'g
 export const Config: z<Config> = z.object({ profilePath: z.string(), authorizationPath: z.string(), databasePath: z.string(),
   workerTools: z.array(z.string()).default(defaultWorkerTools) })
 
+/**
+ * Admission gate for a Session that already froze a Fusion binding. A rejected
+ * pre-step is silent in every client: the turn ends as `blocked` with no reply,
+ * no error, and the next user message is rejected the same way. A runtime that
+ * cannot be restored is therefore not a gate the user can act on, so fail the
+ * turn loudly and name what actually restores the Session.
+ */
+export async function requireRestoredRuntime(agentId: string, restore: () => Promise<unknown>, failures: Map<string, string>): Promise<void> {
+  try {
+    await restore()
+    failures.delete(agentId)
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error)
+    failures.set(agentId, detail)
+    throw new Error(bi(
+      `Fusion 无法恢复本会话的运行时，已中止这一轮：${detail}。已完成的代码改动、Sidekick 报告和任务记录都还在；重启 DSH 后重新发送消息即可继续。`,
+      `Fusion could not restore this session's runtime, so the turn was stopped: ${detail}. Completed edits, the Sidekick report and the task record are preserved; restart DSH and send the message again to continue.`))
+  }
+}
+
 export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   const dshHome = process.env.DSH_HOME || join(homedir(), '.dsh')
   const database = config.databasePath || join(dshHome, 'plugins', name, 'state.sqlite')
@@ -70,6 +90,9 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     worker: runtime?.modelControl.route(binding, 'worker') ?? binding.profile.worker })
   let creating: Promise<FusionCoordinator> | undefined
   const getRuntime = (frozen?: ResolvedProfile): Promise<FusionCoordinator> => {
+    // Never hand out a coordinator that already began closing: every later use
+    // would fail against a disposed context instead of rebuilding one.
+    if (runtime?.closed) runtime = undefined
     if (runtime) return Promise.resolve(runtime)
     if (creating) return creating
     creating = (async () => {
@@ -136,8 +159,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   ctx.effect(() => ctx.on('agent/pre-step', async (payload, next) => {
     const binding = bindings.read(payload.agent.id)?.binding
     if (!binding?.selected) return next()
-    try { await getRuntime({ profile: binding.profile, prompts: binding.prompts }); if (restoreFailure.has(payload.agent.id)) restoreFailure.delete(payload.agent.id) }
-    catch (error) { restoreFailure.set(payload.agent.id, String(error)); return { kind: 'reject' } }
+    await requireRestoredRuntime(payload.agent.id, () => getRuntime({ profile: binding.profile, prompts: binding.prompts }), restoreFailure)
     return next()
   }, { prepend: true }))
   ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: '/api/model-fusion', handler: async (req, res) => {
@@ -285,7 +307,13 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         return { kind: 'success', text: action === 'resume' ? binding.profile.interactionMode === 'model-like' ? bi('已通过原生收件箱提交一次继续操作。', 'One continuation was submitted through the native inbox.') : bi('Fusion 已恢复。发送下一条消息继续当前任务。', 'Fusion resumed. Send a message to continue the task.') : bi(`Fusion ${action} 已完成。`, `Fusion ${action} done.`) }
       } catch (error) { return { kind: 'error', text: error instanceof Error ? error.message : String(error) } }
     } }))
-  ctx.effect(() => async () => { if (creating) await creating.catch(() => undefined); if (runtime) await runtime.close(); store.close() })
+  ctx.effect(() => async () => {
+    if (creating) await creating.catch(() => undefined)
+    const closing = runtime
+    runtime = undefined
+    if (closing) await closing.close()
+    store.close()
+  })
   // Warm only configuration/scopes; initialization performs no inference.
   try { await getRuntime(await configuredProfile()) }
   catch {

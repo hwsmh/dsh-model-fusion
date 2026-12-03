@@ -80,6 +80,9 @@ export class NativeFusionScopes {
     this.#entries.set(agent.id, entry)
     const policy = entry.binding.profile.context[role]
     const scope = agent.ctx
+    // An Agent context that already unwound rejects every late effect with cordis'
+    // opaque `INACTIVE_EFFECT`; name the real cause so the failure is actionable.
+    if (scope.fiber?.uid === null) throw new Error('Fusion Agent scope is inactive: the Agent context was disposed before Fusion could attach')
     let presentationKey: string | undefined
     const stageDisposers: (() => void)[] = []
     const clearStage = () => { for (const dispose of stageDisposers.splice(0).reverse()) dispose() }

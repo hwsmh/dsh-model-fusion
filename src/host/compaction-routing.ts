@@ -24,23 +24,35 @@ export function installCompactionRouting(ctx: Context, input: {
   epoch(binding: SessionBinding): number
 }): () => void {
   let active = true
-  const fiber = ctx.inject(['compactionRoutes'], child => {
-    const registry = child.get('compactionRoutes') as Registry
-    if (registry.apiVersion !== 1 || typeof registry.register !== 'function')
-      throw new Error('Unsupported public compaction routing contract')
-    child.effect(() => registry.register('dsh-model-fusion', agent => {
-      if (!active) return undefined
-      const owner = input.owner(agent)
-      if (!owner) return undefined
-      const { binding, role } = owner
-      const context = input.route(binding, role)
-      const target = binding.profile.compactor?.route ?? context
-      const maxOutputTokens = binding.profile.compactor?.maxOutputTokens
-      return { context: { ...context }, target: { ...target },
-        ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
-        revision: digestOf({ session: agent.id, task: binding.taskId, profile: binding.profile.digest,
-          role, epoch: input.epoch(binding), context, target, maxOutputTokens: maxOutputTokens ?? null }) }
-    }))
-  })
-  return () => { active = false; void fiber.dispose() }
+  let fiber: { dispose(): unknown } | undefined
+  try {
+    fiber = ctx.inject(['compactionRoutes'], child => {
+      const registry = child.get('compactionRoutes') as Registry
+      if (registry.apiVersion !== 1 || typeof registry.register !== 'function')
+        throw new Error('Unsupported public compaction routing contract')
+      child.effect(() => registry.register('dsh-model-fusion', agent => {
+        if (!active) return undefined
+        const owner = input.owner(agent)
+        if (!owner) return undefined
+        const { binding, role } = owner
+        const context = input.route(binding, role)
+        const target = binding.profile.compactor?.route ?? context
+        const maxOutputTokens = binding.profile.compactor?.maxOutputTokens
+        return { context: { ...context }, target: { ...target },
+          ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
+          revision: digestOf({ session: agent.id, task: binding.taskId, profile: binding.profile.digest,
+            role, epoch: input.epoch(binding), context, target, maxOutputTokens: maxOutputTokens ?? null }) }
+      }))
+    })
+  } catch (error) {
+    // Exact compaction routing is an optional integration. A context that already
+    // unwound (cordis `INACTIVE_EFFECT`), or a host without the service, must
+    // degrade to the host's own estimation instead of failing the whole Fusion
+    // runtime: the runtime is rebuilt on every later pre-step, so a throw here
+    // wedges the session in a silent `blocked` turn.
+    active = false
+    ctx.logger.warn(`[dsh-model-fusion] compaction routing unavailable: ${String(error)}`)
+    return () => {}
+  }
+  return () => { active = false; void fiber?.dispose() }
 }

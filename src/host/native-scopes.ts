@@ -7,6 +7,7 @@ import { requestOutputReservation } from '../context/guard.js'
 import type { PhysicalRoute, Role } from '../contracts.js'
 import type { SessionBinding } from './bindings.js'
 import { digestOf } from '../digest.js'
+import { bi } from '../bilingual.js'
 import { FUSION_PROVIDER } from './native-selection.js'
 
 const WORKER_ALWAYS_TOOLS = new Set(['fusion_read_state', 'fusion_read_evidence', 'fusion_submit_result'])
@@ -162,10 +163,22 @@ export class NativeFusionScopes {
       } catch (error) { entry.ready = false; throw error }
     }))
     entry.dispose.push(scope.on('agent/pre-step', async (payload, next) => {
-      if (payload.agent !== agent || !entry.ready) return { kind: 'reject' }
+      if (payload.agent !== agent) return next()
+      if (!entry.ready) throw new Error('Fusion Agent scope is not ready; the Agent context was rebuilt before Fusion could attach')
       await this.callbacks.prepareRequest?.(agent, entry.binding, role, payload.signal)
       payload.signal.throwIfAborted()
-      if (this.callbacks.canRequest(agent, entry.binding, role)) return { kind: 'reject' }
+      const blocked = this.callbacks.canRequest(agent, entry.binding, role)
+      if (blocked) {
+        // A rejected pre-step ends the turn as `blocked` with no reply, no error
+        // and no request, so a Lead parked on a local Fusion control (recovery,
+        // pause, budget) would see nothing at all. Name the gate and the way out;
+        // a Worker is never the agent that acts on those controls, so it keeps
+        // the quiet rejection.
+        if (role === 'lead') throw new Error(bi(
+          `Fusion 暂停了本会话，这一轮没有发出请求：${blocked}。用 /fusion status 查看状态；若显示等待检查或已暂停，先执行 /fusion recover <检查记录> 或 /fusion resume。`,
+          `Fusion paused this session, so the turn made no request: ${blocked}. Use /fusion status; when it reports a pending inspection or a pause, run /fusion recover <note> or /fusion resume first.`))
+        return { kind: 'reject' }
+      }
       this.callbacks.beforeStep?.(agent, entry.binding, role)
       const decision = await next()
       if (decision.kind === 'reject') return decision

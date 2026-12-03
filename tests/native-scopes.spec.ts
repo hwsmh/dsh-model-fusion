@@ -43,3 +43,57 @@ describe('NativeFusionScopes.install tool order', () => {
     expect(order).toEqual(['installTools', 'refreshTools'])
   })
 })
+
+describe('NativeFusionScopes pre-step gate', () => {
+  const dispose = () => {}
+  function fixture(role: 'lead' | 'worker', reason: string | undefined) {
+    const handlers = new Map<string, (payload: unknown, next: () => Promise<unknown>) => Promise<unknown>>()
+    const fake = {
+      id: `${role}-1`,
+      status: 'idle',
+      ctx: {
+        tools: { guard: () => dispose, restrict: () => dispose, get: () => undefined },
+        on: (name: string, handler: (payload: unknown, next: () => Promise<unknown>) => Promise<unknown>) => {
+          handlers.set(name, handler)
+          return dispose
+        },
+        systemPrompt: { section: () => dispose },
+      },
+    } as unknown as Agent
+    const scopes = new NativeFusionScopes({
+      canRequest: () => reason,
+      canExecute: () => undefined,
+      beforeRequest: () => {},
+      installTools: () => [dispose],
+      readOnlyTools: () => ['fusion_delegate'],
+    })
+    scopes.install(fake, {
+      schemaVersion: 1, sessionId: `${role}-1`, taskId: TaskId('task-1'), selected: true, profile, prompts,
+    }, role)
+    const gate = handlers.get('agent/pre-step')
+    if (!gate) throw new Error('pre-step gate was not installed')
+    return { gate, fake }
+  }
+  const entry = (agent: Agent, kind = 'enter') => [
+    { agent, signal: { throwIfAborted: () => {} } }, async () => ({ kind, messages: [] }),
+  ] as const
+
+  it('names the paused gate instead of rejecting a Lead step silently', async () => {
+    const { gate, fake } = fixture('lead', 'Fusion execution is gated: RECOVERING')
+    const [payload, next] = entry(fake)
+    await expect(gate(payload, next)).rejects.toThrow(/RECOVERING/)
+    await expect(gate(payload, next)).rejects.toThrow(/fusion recover/)
+  })
+
+  it('keeps the quiet rejection for a Worker the Lead controls', async () => {
+    const { gate, fake } = fixture('worker', 'Fusion execution is gated: RECOVERING')
+    const [payload, next] = entry(fake)
+    await expect(gate(payload, next)).resolves.toEqual({ kind: 'reject' })
+  })
+
+  it('enters the step when no gate blocks it', async () => {
+    const { gate, fake } = fixture('lead', undefined)
+    const [payload, next] = entry(fake)
+    await expect(gate(payload, next)).resolves.toMatchObject({ kind: 'enter' })
+  })
+})
